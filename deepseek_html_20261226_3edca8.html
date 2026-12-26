@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GLTF / GLB Viewer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1a1a; font-family: system-ui, sans-serif; }
+  #canvas-wrap { width: 100%; height: 100%; position: relative; }
+  canvas { display: block; }
+
+  #ui {
+    position: fixed; top: 16px; left: 16px; z-index: 10;
+    display: flex; flex-direction: column; gap: 10px;
+    background: rgba(20,20,20,.82); backdrop-filter: blur(10px);
+    padding: 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,.12);
+    color: #eee; font-size: 13px; max-width: 300px;
+  }
+  #ui h1 { font-size: 15px; font-weight: 600; margin-bottom: 2px; }
+  #ui .hint { color: #aaa; font-size: 11px; line-height: 1.4; }
+
+  .drop-zone {
+    border: 2px dashed rgba(255,255,255,.25); border-radius: 8px;
+    padding: 14px; text-align: center; cursor: pointer;
+    transition: .2s; color: #ccc; font-size: 12px;
+  }
+  .drop-zone:hover, .drop-zone.dragover {
+    border-color: #4dabf7; background: rgba(77,171,247,.1); color: #fff;
+  }
+
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  button {
+    background: rgba(255,255,255,.1); color: #eee; border: 1px solid rgba(255,255,255,.15);
+    padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    transition: .15s;
+  }
+  button:hover { background: rgba(255,255,255,.2); }
+  button.active { background: #4dabf7; color: #000; border-color: #4dabf7; }
+
+  #info { font-size: 11px; color: #aaa; line-height: 1.5; word-break: break-word; }
+  #info b { color: #eee; }
+
+  #loading {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(0,0,0,.5); z-index: 20; color: #fff; font-size: 14px;
+  }
+  #loading.show { display: flex; }
+  .spinner {
+    width: 34px; height: 34px; border: 3px solid rgba(255,255,255,.2);
+    border-top-color: #4dabf7; border-radius: 50%; animation: spin 1s linear infinite; margin-right: 12px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #file-input { display: none; }
+</style>
+</head>
+<body>
+
+<div id="canvas-wrap"></div>
+
+<div id="ui">
+  <h1>GLTF / GLB Viewer</h1>
+  <div class="hint">Перетащите файл сюда или выберите вручную. Поддерживаются .gltf, .glb, .bin и текстуры.</div>
+
+  <div class="drop-zone" id="drop-zone">
+    📂 Перетащите файлы сюда<br>или нажмите для выбора
+  </div>
+  <input type="file" id="file-input" multiple accept=".gltf,.glb,.bin,.png,.jpg,.jpeg,.webp">
+
+  <div class="row">
+    <button id="btn-wire">Каркас</button>
+    <button id="btn-grid" class="active">Сетка</button>
+    <button id="btn-autorotate">Вращение</button>
+    <button id="btn-reset">Сброс</button>
+  </div>
+
+  <div id="info"></div>
+</div>
+
+<div id="loading"><div class="spinner"></div><span>Загрузка модели…</span></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+// ---------- Сцена ----------
+const wrap = document.getElementById('canvas-wrap');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+wrap.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a1a);
+
+const camera = new THREE.PerspectiveCamera(45, wrap.clientWidth / wrap.clientHeight, 0.01, 10000);
+camera.position.set(3, 3, 5);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.screenSpacePanning = true;
+controls.minDistance = 0.01;
+controls.maxDistance = 5000;
+
+// ---------- Свет ----------
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
+
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+keyLight.position.set(5, 10, 7);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0xffffff, 0.8);
+fillLight.position.set(-6, 4, -5);
+scene.add(fillLight);
+
+// Environment (для PBR-материалов)
+const pmrem = new THREE.PMREMGenerator(renderer);
+pmrem.compileEquirectangularShader();
+new RGBELoader().load(
+  'https://unpkg.com/three@0.160.0/examples/hdr/venice_sunset_1k.hdr',
+  (tex) => {
+    const envMap = pmrem.fromEquirectangular(tex).texture;
+    scene.environment = envMap;
+    tex.dispose();
+  },
+  undefined,
+  () => { /* если не загрузилось — не критично */ }
+);
+
+// ---------- Сетка ----------
+const grid = new THREE.GridHelper(10, 10, 0x4dabf7, 0x333333);
+grid.material.transparent = true;
+grid.material.opacity = 0.6;
+scene.add(grid);
+
+// ---------- Загрузчики ----------
+const dracoLoader = new DRACOLoader();
+dracoLoader.setDecoderPath('https://unpkg.com/three@0.160.0/examples/jsm/libs/draco/');
+dracoLoader.setDecoderConfig({ type: 'js' });
+
+const gltfLoader = new GLTFLoader();
+gltfLoader.setDRACOLoader(dracoLoader);
+
+// ---------- Состояние ----------
+let currentModel = null;
+const objectURLs = [];
+const texturesCache = new Map(); // имя -> blob URL
+
+const loadingEl = document.getElementById('loading');
+const infoEl = document.getElementById('info');
+
+function setLoading(show) {
+  loadingEl.classList.toggle('show', show);
+}
+
+// ---------- Загрузка файлов ----------
+function handleFiles(fileList) {
+  const files = Array.from(fileList);
+  if (!files.length) return;
+
+  // Ищем главный файл модели
+  const modelFile = files.find(f => /\.(gltf|glb)$/i.test(f.name));
+  if (!modelFile) {
+    alert('Не найден файл .gltf или .glb');
+    return;
+  }
+
+  // Сохраняем все ресурсы по имени
+  texturesCache.clear();
+  files.forEach(f => {
+    if (f !== modelFile) {
+      const url = URL.createObjectURL(f);
+      objectURLs.push(url);
+      texturesCache.set(f.name, url);
+    }
+  });
+
+  setLoading(true);
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    const data = reader.result;
+
+    if (/\.glb$/i.test(modelFile.name)) {
+      // GLB — бинарный, можно передать ArrayBuffer
+      loadModel(data, modelFile.name);
+    } else {
+      // GLTF — JSON; подменяем uri на blob-URL из кэша
+      try {
+        const json = JSON.parse(data);
+        if (json.buffers) {
+          json.buffers.forEach(buf => {
+            if (buf.uri && !buf.uri.startsWith('data:')) {
+              const name = decodeURIComponent(buf.uri.split('/').pop());
+              if (texturesCache.has(name)) buf.uri = texturesCache.get(name);
+            }
+          });
+        }
+        if (json.images) {
+          json.images.forEach(img => {
+            if (img.uri && !img.uri.startsWith('data:')) {
+              const name = decodeURIComponent(img.uri.split('/').pop());
+              if (texturesCache.has(name)) img.uri = texturesCache.get(name);
+            }
+          });
+        }
+        loadModel(JSON.stringify(json), modelFile.name);
+      } catch (e) {
+        console.error(e);
+        alert('Ошибка парсинга .gltf: ' + e.message);
+        setLoading(false);
+      }
+    }
+  };
+
+  reader.onerror = () => {
+    alert('Ошибка чтения файла');
+    setLoading(false);
+  };
+
+  if (/\.glb$/i.test(modelFile.name)) reader.readAsArrayBuffer(modelFile);
+  else reader.readAsText(modelFile);
+}
+
+function loadModel(source, filename) {
+  gltfLoader.load(
+    // Для GLTFLoader можно передать URL, но у нас данные — используем parse
+    // Однако parse для GLTF+bin-зависимостей удобнее через load с blob
+    // Поэтому создадим blob URL из строки/буфера
+    typeof source === 'string' ? URL.createObjectURL(new Blob([source], { type: 'model/gltf+json' }))
+                              : URL.createObjectURL(new Blob([source], { type: 'model/gltf-binary' })),
+    (gltf) => {
+      onModelLoaded(gltf, filename);
+    },
+    (xhr) => {
+      // progress
+    },
+    (err) => {
+      console.error(err);
+      alert('Ошибка загрузки модели: ' + (err.message || err));
+      setLoading(false);
+    }
+  );
+}
+
+function onModelLoaded(gltf, filename) {
+  // Удаляем предыдущую модель
+  if (currentModel) {
+    scene.remove(currentModel);
+    disposeObject(currentModel);
+    currentModel = null;
+  }
+
+  const model = gltf.scene || gltf.scenes[0];
+  if (!model) {
+    alert('В файле нет сцены');
+    setLoading(false);
+    return;
+  }
+
+  model.traverse(o => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+      if (o.material) {
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        mats.forEach(m => {
+          if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+          if (m.emissiveMap) m.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+          m.needsUpdate = true;
+        });
+      }
+    }
+  });
+
+  scene.add(model);
+  currentModel = model;
+
+  // Авто-кадрирование
+  frameObject(model);
+
+  // Информация
+  let meshes = 0, tris = 0, verts = 0, mats = new Set();
+  model.traverse(o => {
+    if (o.isMesh) {
+      meshes++;
+      const g = o.geometry;
+      if (g) {
+        verts += g.attributes.position ? g.attributes.position.count : 0;
+        if (g.index) tris += g.index.count / 3;
+        else if (g.attributes.position) tris += g.attributes.position.count / 3;
+      }
+      if (o.material) {
+        (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => mats.add(m.uuid));
+      }
+    }
+  });
+
+  const box = new THREE.Box3().setFromObject(model);
+  const size = new THREE.Vector3();
+  box.getSize(size);
+
+  infoEl.innerHTML = `
+    <b>${filename}</b><br>
+    Меши: ${meshes} · Материалы: ${mats.size}<br>
+    Вершины: ${verts.toLocaleString()} · Треугольники: ${Math.round(tris).toLocaleString()}<br>
+    Размер: ${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)}
+  `;
+
+  setLoading(false);
+}
+
+function frameObject(object) {
+  const box = new THREE.Box3().setFromObject(object);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const dist = maxDim / (2 * Math.tan(camera.fov * Math.PI / 360)) * 1.6;
+
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(dist * 0.8, dist * 0.6, dist * 0.8));
+  camera.near = Math.max(maxDim / 1000, 0.001);
+  camera.far = Math.max(maxDim * 1000, 1000);
+  camera.updateProjectionMatrix();
+  controls.update();
+
+  // Подгоняем сетку под размер
+  const gridSize = Math.ceil(maxDim * 2) || 10;
+  grid.scale.setScalar(gridSize / 10);
+  grid.position.y = box.min.y;
+}
+
+function disposeObject(obj) {
+  obj.traverse(o => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) {
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(m => {
+        for (const k in m) {
+          if (m[k] && m[k].isTexture) m[k].dispose();
+        }
+        m.dispose();
+      });
+    }
+  });
+}
+
+// ---------- UI ----------
+const dropZone = document.getElementById('drop-zone');
+const fileInput = document.getElementById('file-input');
+
+dropZone.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', e => handleFiles(e.target.files));
+
+['dragenter', 'dragover'].forEach(ev => {
+  dropZone.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation();
+    dropZone.classList.add('dragover');
+  });
+});
+['dragleave', 'drop'].forEach(ev => {
+  dropZone.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation();
+    dropZone.classList.remove('dragover');
+  });
+});
+dropZone.addEventListener('drop', e => {
+  handleFiles(e.dataTransfer.files);
+});
+
+// Drag&drop на всё окно
+window.addEventListener('dragover', e => { e.preventDefault(); });
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+});
+
+// Кнопки
+document.getElementById('btn-wire').addEventListener('click', (e) => {
+  if (!currentModel) return;
+  const btn = e.target;
+  const on = !btn.classList.contains('active');
+  btn.classList.toggle('active', on);
+  currentModel.traverse(o => {
+    if (o.isMesh && o.material) {
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(m => { m.wireframe = on; });
+    }
+  });
+});
+
+document.getElementById('btn-grid').addEventListener('click', (e) => {
+  grid.visible = !grid.visible;
+  e.target.classList.toggle('active', grid.visible);
+});
+
+document.getElementById('btn-autorotate').addEventListener('click', (e) => {
+  controls.autoRotate = !controls.autoRotate;
+  controls.autoRotateSpeed = 2.0;
+  e.target.classList.toggle('active', controls.autoRotate);
+});
+
+document.getElementById('btn-reset').addEventListener('click', () => {
+  if (currentModel) frameObject(currentModel);
+  else {
+    controls.target.set(0, 0, 0);
+    camera.position.set(3, 3, 5);
+    controls.update();
+  }
+});
+
+// ---------- Resize ----------
+function onResize() {
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+
+// ---------- Render loop ----------
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// ---------- Очистка ----------
+window.addEventListener('beforeunload', () => {
+  objectURLs.forEach(u => URL.revokeObjectURL(u));
+});
+</script>
+</body>
+</html>
